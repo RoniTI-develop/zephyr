@@ -16,6 +16,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(bt_mesh_blob_srv);
 
+#define CHUNK_SIZE_MAX BLOB_CHUNK_SIZE_MAX(BT_MESH_RX_SDU_MAX)
 #define MTU_SIZE_MAX (BT_MESH_RX_SDU_MAX - BT_MESH_MIC_SHORT)
 
 /* The Receive BLOB Timeout Timer */
@@ -52,8 +53,9 @@ static inline uint32_t block_count_get(const struct bt_mesh_blob_srv *srv)
 
 static inline uint32_t max_chunk_size(const struct bt_mesh_blob_srv *srv)
 {
-	return MIN((srv->state.mtu_size - 2 - BT_MESH_MODEL_OP_LEN(BT_MESH_BLOB_OP_CHUNK)),
-		   BLOB_RX_CHUNK_SIZE);
+	return MIN((srv->state.mtu_size - 2 -
+		    BT_MESH_MODEL_OP_LEN(BT_MESH_BLOB_OP_CHUNK)),
+		   CHUNK_SIZE_MAX);
 }
 
 static inline uint32_t max_chunk_count(const struct bt_mesh_blob_srv *srv)
@@ -151,17 +153,63 @@ static int pull_req_max(const struct bt_mesh_blob_srv *srv)
 			BLOB_CHUNK_SDU_LEN(srv->state.xfer.chunk_size),
 			BT_MESH_APP_SEG_SDU_MAX);
 
-		/* It is possible that the friend node cannot hold all segments per chunk. In this
-		 * case, we should request at least 1 chunk. As requesting `0` would be invalid.
-		 */
-		count = MAX(1, MIN(CONFIG_BT_MESH_BLOB_SRV_PULL_REQ_COUNT,
-			    bt_mesh.lpn.queue_size / segments_per_chunk));
-
+		count = MIN(CONFIG_BT_MESH_BLOB_SRV_PULL_REQ_COUNT,
+			    bt_mesh.lpn.queue_size / segments_per_chunk);
 	}
 #endif
 
 	return MIN(count, missing_chunks(&srv->block));
 }
+
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+/* Forget the chunks requested from the Client and the scheduled early report. */
+static void pull_req_clear(struct bt_mesh_blob_srv *srv)
+{
+	srv->pull.req_count = 0;
+	srv->pull.fast_armed = false;
+}
+
+/* Remember a chunk requested from the Client. pull_req_max() never returns more than
+ * CONFIG_BT_MESH_BLOB_SRV_PULL_REQ_COUNT, the check only guards the array.
+ */
+static void pull_req_add(struct bt_mesh_blob_srv *srv, uint16_t idx)
+{
+	if (srv->pull.req_count < ARRAY_SIZE(srv->pull.req)) {
+		srv->pull.req[srv->pull.req_count++] = idx;
+	}
+}
+
+/* Mesh BLOB Transfer Model v1.0, section 5.2.4: when all requested chunks have been
+ * received, stop waiting for the Reception timer and send the next Partial Block Report.
+ * The timer stays as the fallback for lost chunks.
+ */
+static void pull_fast_report_check(struct bt_mesh_blob_srv *srv)
+{
+	if (srv->state.xfer.mode != BT_MESH_BLOB_XFER_MODE_PULL || srv->pull.fast_armed ||
+	    !srv->pull.req_count) {
+		return;
+	}
+
+	for (int i = 0; i < srv->pull.req_count; i++) {
+		if (blob_chunk_missing_get(srv->block.missing, srv->pull.req[i])) {
+			return;
+		}
+	}
+
+	srv->pull.fast_armed = true;
+	LOG_INF("fast report: req %u done", srv->pull.req_count);
+	k_work_reschedule(&srv->pull.report,
+			  K_MSEC(CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT_DELAY));
+}
+#else
+static inline void pull_req_clear(struct bt_mesh_blob_srv *srv)
+{
+}
+
+static inline void pull_req_add(struct bt_mesh_blob_srv *srv, uint16_t idx)
+{
+}
+#endif /* CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT */
 
 static void report_sent(int err, void *cb_data)
 {
@@ -197,12 +245,20 @@ static void block_report(struct bt_mesh_blob_srv *srv)
 
 	count = pull_req_max(srv);
 
+	pull_req_clear(srv);
+
 	for (i = 0; i < srv->block.chunk_count && count; ++i) {
 		if (blob_chunk_missing_get(srv->block.missing, i)) {
 			buf_chunk_index_add(&buf, i);
+			pull_req_add(srv, i);
 			count--;
 		}
 	}
+
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+	LOG_DBG("Partial Block Report: block %u, req %u", srv->block.number,
+		srv->pull.req_count);
+#endif
 
 	(void)bt_mesh_model_send(srv->mod, &ctx, &buf, &report_cb, srv);
 }
@@ -223,10 +279,10 @@ static void cancel(struct bt_mesh_blob_srv *srv)
 	srv->state.xfer.mode = BT_MESH_BLOB_XFER_MODE_NONE;
 	srv->state.ttl = BT_MESH_TTL_DEFAULT;
 	srv->block.number = 0xffff;
-	memset(srv->block.missing, 0, sizeof(srv->block.missing));
 	srv->state.xfer.chunk_size = 0xffff;
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	io_close(srv);
 	erase_state(srv);
 
@@ -240,6 +296,7 @@ static void suspend(struct bt_mesh_blob_srv *srv)
 	LOG_DBG("");
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_SUSPENDED);
 	if (srv->cb && srv->cb->suspended) {
 		srv->cb->suspended(srv);
@@ -251,6 +308,7 @@ static void resume(struct bt_mesh_blob_srv *srv)
 	LOG_DBG("Resuming");
 
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_BLOCK);
+	pull_req_clear(srv);
 	reset_timer(srv);
 }
 
@@ -259,6 +317,7 @@ static void end(struct bt_mesh_blob_srv *srv)
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_COMPLETE);
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	io_close(srv);
 	erase_state(srv);
 
@@ -312,6 +371,8 @@ static void report_timeout(struct k_work *work)
 	    srv->phase != BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK) {
 		return;
 	}
+
+	LOG_INF("report: timeout fallback");
 
 	block_report(srv);
 }
@@ -401,11 +462,24 @@ static void block_status_rsp(struct bt_mesh_blob_srv *srv,
 
 	} else if (format == BT_MESH_BLOB_CHUNKS_MISSING_ENCODED) {
 		int count = pull_req_max(srv);
+		/* The Client sends exactly the chunks listed here, so this list is the
+		 * first request of the block (or a new request after a Block Get).
+		 */
+		bool record = IS_ENABLED(CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT) &&
+			      status == BT_MESH_BLOB_SUCCESS &&
+			      srv->phase == BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK;
+
+		if (record) {
+			pull_req_clear(srv);
+		}
 
 		for (i = 0; (i < srv->block.chunk_count) && count; ++i) {
 			if (blob_chunk_missing_get(srv->block.missing, i)) {
 				LOG_DBG("Missing %u", i);
 				buf_chunk_index_add(&buf, i);
+				if (record) {
+					pull_req_add(srv, i);
+				}
 				count--;
 			}
 		}
@@ -695,6 +769,7 @@ static int handle_block_start(const struct bt_mesh_model *mod, struct bt_mesh_ms
 
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK);
 	blob_chunk_missing_set_all(&srv->block);
+	pull_req_clear(srv);
 
 	LOG_DBG("%u: (%u/%u)\n\tsize: %u\n\tchunk size: %u\n\tchunk count: %u",
 		srv->block.number, srv->block.number + 1, block_count_get(srv),
@@ -762,7 +837,13 @@ static int handle_chunk(const struct bt_mesh_model *mod, struct bt_mesh_msg_ctx 
 
 	reset_timer(srv);
 	if (srv->state.xfer.mode == BT_MESH_BLOB_XFER_MODE_PULL) {
-		k_work_reschedule(&srv->pull.report, REPORT_TIMER_TIMEOUT);
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+		/* Keep the early report that is already scheduled. */
+		if (!srv->pull.fast_armed)
+#endif
+		{
+			k_work_reschedule(&srv->pull.report, REPORT_TIMER_TIMEOUT);
+		}
 	}
 
 	if (!blob_chunk_missing_get(srv->block.missing, idx)) {
@@ -777,6 +858,9 @@ static int handle_chunk(const struct bt_mesh_model *mod, struct bt_mesh_msg_ctx 
 
 	blob_chunk_missing_set(srv->block.missing, idx, false);
 	if (missing_chunks(&srv->block)) {
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+		pull_fast_report_check(srv);
+#endif
 		return 0;
 	}
 
@@ -825,27 +909,7 @@ static int handle_info_get(const struct bt_mesh_model *mod, struct bt_mesh_msg_c
 	net_buf_simple_add_u8(&rsp, BLOB_BLOCK_SIZE_LOG_MIN);
 	net_buf_simple_add_u8(&rsp, BLOB_BLOCK_SIZE_LOG_MAX);
 	net_buf_simple_add_le16(&rsp, CONFIG_BT_MESH_BLOB_CHUNK_COUNT_MAX);
-
-#if defined(CONFIG_BT_MESH_LOW_POWER)
-	/* If friendship is established, then chunk size is according to friend's queue size.
-	 * Chunk size = (Queue size * Segment size) - (Opcode (1) - Chunk Number (2)
-	 *               - 8 byte MIC (max))
-	 */
-	if (bt_mesh_lpn_established() && bt_mesh.lpn.queue_size > 0) {
-		uint16_t chunk_size = (bt_mesh.lpn.queue_size * 12) - 11;
-
-		chunk_size = MIN(chunk_size, BLOB_RX_CHUNK_SIZE);
-		net_buf_simple_add_le16(&rsp, chunk_size);
-		if (bt_mesh.lpn.queue_size <= 2) {
-			LOG_WRN("FndQ too small %u", bt_mesh.lpn.queue_size);
-		}
-	} else {
-		net_buf_simple_add_le16(&rsp, BLOB_RX_CHUNK_SIZE);
-	}
-#else
-	net_buf_simple_add_le16(&rsp, BLOB_RX_CHUNK_SIZE);
-#endif
-
+	net_buf_simple_add_le16(&rsp, CHUNK_SIZE_MAX);
 	net_buf_simple_add_le32(&rsp, CONFIG_BT_MESH_BLOB_SIZE_MAX);
 	net_buf_simple_add_le16(&rsp, MTU_SIZE_MAX);
 	net_buf_simple_add_u8(&rsp, BT_MESH_BLOB_XFER_MODE_ALL);
@@ -962,6 +1026,7 @@ static void blob_srv_reset(const struct bt_mesh_model *mod)
 	srv->state.xfer.mode = BT_MESH_BLOB_XFER_MODE_NONE;
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	erase_state(srv);
 }
 
