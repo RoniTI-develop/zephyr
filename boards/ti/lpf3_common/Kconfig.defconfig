@@ -59,9 +59,6 @@ if BT_MESH
 	config BT_HOST_CRYPTO_PRNG
 		default n
 
-	config BT_CTLR_CRYPTO
-		default y
-
 	config BT_HOST_CRYPTO
 		default y
 

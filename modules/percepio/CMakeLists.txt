@@ -45,6 +45,10 @@ if(CONFIG_PERCEPIO_TRACERECORDER)
       ${TRACERECORDER_DIR}/streamports/Jlink_RTT/trcStreamPort.c
     )
 
+    # Percepio's bundled SEGGER_RTT_Conf.h shadows the segger module's one and
+    # would select the ASM RTT variant, which Zephyr does not build.
+    zephyr_compile_definitions(RTT_USE_ASM=0)
+
     zephyr_include_directories(
       ${TRACERECORDER_DIR}/kernelports/Zephyr/streamports/Jlink_RTT/config/
       ${TRACERECORDER_DIR}/streamports/Jlink_RTT/include/
