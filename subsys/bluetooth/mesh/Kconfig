@@ -952,6 +952,34 @@ config BT_MESH_BLOB_SRV_PULL_REQ_COUNT
 	  is instantiated on a Low Power node, the pull request count will be
 	  trimmed to not overflow the Friend queue.
 
+config BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+	bool "Send the Partial Block Report as soon as all requested chunks arrive"
+	help
+	  In Pull mode (Pull BLOB Transfer Mode), the BLOB Transfer Server asks
+	  the Client for a few chunks, either in a BLOB Partial Block Report or
+	  in the BLOB Block Status message that answers a BLOB Block Start.
+	  Without this option the server waits for the Partial Block Report
+	  timer (BT_MESH_BLOB_REPORT_TIMEOUT) to expire before it asks for the
+	  next chunks, even when all requested chunks have already arrived.
+
+	  With this option the server sends the next Partial Block Report as
+	  soon as all requested chunks have been received. This follows the
+	  Mesh Binary Large Object Transfer Model v1.0, section 5.2.4 (Pull
+	  BLOB procedure, Tables 5.6-5.7): when all chunks requested by the
+	  Partial Block Report or Block Status message have been received, the
+	  Reception timer is stopped and the server checks the chunks and, if
+	  the block is not complete, sends a Partial Block Report. The timer
+	  (BT_MESH_BLOB_REPORT_TIMEOUT) stays as the fallback for lost chunks.
+
+config BT_MESH_BLOB_SRV_PULL_FAST_REPORT_DELAY
+	int "Delay before the early Partial Block Report (ms)"
+	depends on BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+	default 50
+	range 0 1000
+	help
+	  Time between receiving the last requested chunk and sending the
+	  Partial Block Report, in milliseconds.
+
 config BT_MESH_BLOB_SIZE_MAX
 	int "Largest BLOB size in bytes"
 	default 524288

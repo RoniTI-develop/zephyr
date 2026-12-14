@@ -155,6 +155,13 @@ struct bt_mesh_blob_srv {
 	struct {
 		uint16_t chunk_idx;
 		struct k_work_delayable report;
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+		/* Chunks requested by the last Partial Block Report or Block Status. */
+		uint16_t req[CONFIG_BT_MESH_BLOB_SRV_PULL_REQ_COUNT];
+		uint8_t req_count;
+		/* The next Partial Block Report is already scheduled. */
+		bool fast_armed;
+#endif
 	} pull;
 };
 
