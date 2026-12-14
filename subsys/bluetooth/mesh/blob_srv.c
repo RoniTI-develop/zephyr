@@ -163,6 +163,56 @@ static int pull_req_max(const struct bt_mesh_blob_srv *srv)
 	return MIN(count, missing_chunks(&srv->block));
 }
 
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+/* Forget the chunks requested from the Client and the scheduled early report. */
+static void pull_req_clear(struct bt_mesh_blob_srv *srv)
+{
+	srv->pull.req_count = 0;
+	srv->pull.fast_armed = false;
+}
+
+/* Remember a chunk requested from the Client. pull_req_max() never returns more than
+ * CONFIG_BT_MESH_BLOB_SRV_PULL_REQ_COUNT, the check only guards the array.
+ */
+static void pull_req_add(struct bt_mesh_blob_srv *srv, uint16_t idx)
+{
+	if (srv->pull.req_count < ARRAY_SIZE(srv->pull.req)) {
+		srv->pull.req[srv->pull.req_count++] = idx;
+	}
+}
+
+/* Mesh BLOB Transfer Model v1.0, section 5.2.4: when all requested chunks have been
+ * received, stop waiting for the Reception timer and send the next Partial Block Report.
+ * The timer stays as the fallback for lost chunks.
+ */
+static void pull_fast_report_check(struct bt_mesh_blob_srv *srv)
+{
+	if (srv->state.xfer.mode != BT_MESH_BLOB_XFER_MODE_PULL || srv->pull.fast_armed ||
+	    !srv->pull.req_count) {
+		return;
+	}
+
+	for (int i = 0; i < srv->pull.req_count; i++) {
+		if (blob_chunk_missing_get(srv->block.missing, srv->pull.req[i])) {
+			return;
+		}
+	}
+
+	srv->pull.fast_armed = true;
+	LOG_INF("fast report: req %u done", srv->pull.req_count);
+	k_work_reschedule(&srv->pull.report,
+			  K_MSEC(CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT_DELAY));
+}
+#else
+static inline void pull_req_clear(struct bt_mesh_blob_srv *srv)
+{
+}
+
+static inline void pull_req_add(struct bt_mesh_blob_srv *srv, uint16_t idx)
+{
+}
+#endif /* CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT */
+
 static void report_sent(int err, void *cb_data)
 {
 	struct bt_mesh_blob_srv *srv = cb_data;
@@ -197,12 +247,20 @@ static void block_report(struct bt_mesh_blob_srv *srv)
 
 	count = pull_req_max(srv);
 
+	pull_req_clear(srv);
+
 	for (i = 0; i < srv->block.chunk_count && count; ++i) {
 		if (blob_chunk_missing_get(srv->block.missing, i)) {
 			buf_chunk_index_add(&buf, i);
+			pull_req_add(srv, i);
 			count--;
 		}
 	}
+
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+	LOG_DBG("Partial Block Report: block %u, req %u", srv->block.number,
+		srv->pull.req_count);
+#endif
 
 	(void)bt_mesh_model_send(srv->mod, &ctx, &buf, &report_cb, srv);
 }
@@ -227,6 +285,7 @@ static void cancel(struct bt_mesh_blob_srv *srv)
 	srv->state.xfer.chunk_size = 0xffff;
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	io_close(srv);
 	erase_state(srv);
 
@@ -240,6 +299,7 @@ static void suspend(struct bt_mesh_blob_srv *srv)
 	LOG_DBG("");
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_SUSPENDED);
 	if (srv->cb && srv->cb->suspended) {
 		srv->cb->suspended(srv);
@@ -251,6 +311,7 @@ static void resume(struct bt_mesh_blob_srv *srv)
 	LOG_DBG("Resuming");
 
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_BLOCK);
+	pull_req_clear(srv);
 	reset_timer(srv);
 }
 
@@ -259,6 +320,7 @@ static void end(struct bt_mesh_blob_srv *srv)
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_COMPLETE);
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	io_close(srv);
 	erase_state(srv);
 
@@ -312,6 +374,17 @@ static void report_timeout(struct k_work *work)
 	    srv->phase != BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK) {
 		return;
 	}
+
+	/* Read before block_report(), which clears fast_armed. */
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+	if (srv->pull.fast_armed) {
+		LOG_DBG("report: fast");
+	} else {
+		LOG_INF("report: timeout fallback");
+	}
+#else
+	LOG_INF("report: timeout fallback");
+#endif
 
 	block_report(srv);
 }
@@ -401,11 +474,24 @@ static void block_status_rsp(struct bt_mesh_blob_srv *srv,
 
 	} else if (format == BT_MESH_BLOB_CHUNKS_MISSING_ENCODED) {
 		int count = pull_req_max(srv);
+		/* The Client sends exactly the chunks listed here, so this list is the
+		 * first request of the block (or a new request after a Block Get).
+		 */
+		bool record = IS_ENABLED(CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT) &&
+			      status == BT_MESH_BLOB_SUCCESS &&
+			      srv->phase == BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK;
+
+		if (record) {
+			pull_req_clear(srv);
+		}
 
 		for (i = 0; (i < srv->block.chunk_count) && count; ++i) {
 			if (blob_chunk_missing_get(srv->block.missing, i)) {
 				LOG_DBG("Missing %u", i);
 				buf_chunk_index_add(&buf, i);
+				if (record) {
+					pull_req_add(srv, i);
+				}
 				count--;
 			}
 		}
@@ -695,6 +781,7 @@ static int handle_block_start(const struct bt_mesh_model *mod, struct bt_mesh_ms
 
 	phase_set(srv, BT_MESH_BLOB_XFER_PHASE_WAITING_FOR_CHUNK);
 	blob_chunk_missing_set_all(&srv->block);
+	pull_req_clear(srv);
 
 	LOG_DBG("%u: (%u/%u)\n\tsize: %u\n\tchunk size: %u\n\tchunk count: %u",
 		srv->block.number, srv->block.number + 1, block_count_get(srv),
@@ -762,7 +849,13 @@ static int handle_chunk(const struct bt_mesh_model *mod, struct bt_mesh_msg_ctx 
 
 	reset_timer(srv);
 	if (srv->state.xfer.mode == BT_MESH_BLOB_XFER_MODE_PULL) {
-		k_work_reschedule(&srv->pull.report, REPORT_TIMER_TIMEOUT);
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+		/* Keep the early report that is already scheduled. */
+		if (!srv->pull.fast_armed)
+#endif
+		{
+			k_work_reschedule(&srv->pull.report, REPORT_TIMER_TIMEOUT);
+		}
 	}
 
 	if (!blob_chunk_missing_get(srv->block.missing, idx)) {
@@ -777,6 +870,9 @@ static int handle_chunk(const struct bt_mesh_model *mod, struct bt_mesh_msg_ctx 
 
 	blob_chunk_missing_set(srv->block.missing, idx, false);
 	if (missing_chunks(&srv->block)) {
+#ifdef CONFIG_BT_MESH_BLOB_SRV_PULL_FAST_REPORT
+		pull_fast_report_check(srv);
+#endif
 		return 0;
 	}
 
@@ -962,6 +1058,7 @@ static void blob_srv_reset(const struct bt_mesh_model *mod)
 	srv->state.xfer.mode = BT_MESH_BLOB_XFER_MODE_NONE;
 	k_work_cancel_delayable(&srv->rx_timeout);
 	k_work_cancel_delayable(&srv->pull.report);
+	pull_req_clear(srv);
 	erase_state(srv);
 }
 
