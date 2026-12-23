@@ -522,7 +522,7 @@ void bt_mesh_prov_reset(void)
 		bt_mesh_pb_adv_reset();
 	}
 
-	if (IS_ENABLED(CONFIG_BT_MESH_PB_GATT)) {
+	if (IS_ENABLED(CONFIG_BT_MESH_PB_GATT_COMMON)) {
 		bt_mesh_pb_gatt_reset();
 	}
 
@@ -546,7 +546,7 @@ int bt_mesh_prov_init(const struct bt_mesh_prov *prov_info)
 		bt_mesh_pb_adv_init();
 	}
 
-	if (IS_ENABLED(CONFIG_BT_MESH_PB_GATT)) {
+	if (IS_ENABLED(CONFIG_BT_MESH_PB_GATT_COMMON)) {
 		bt_mesh_pb_gatt_init();
 	}
 
